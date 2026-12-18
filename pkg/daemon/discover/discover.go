@@ -39,6 +39,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 )
 
 const (
@@ -345,9 +346,14 @@ func updateDeviceCM(ctx context.Context, clusterdContext *clusterd.Context) erro
 	if cm == nil {
 		cm, err = clusterdContext.Clientset.CoreV1().ConfigMaps(namespace).Get(ctx, cmName, metav1.GetOptions{})
 	}
+	ownerRefsUpdated := false
 	if err == nil {
 		lastDevice = cm.Data[LocalDiskCMData]
 		logger.Debugf("last devices %s", lastDevice)
+		ownerRefsUpdated, err = ensureDeviceCMOwnerRefs(ctx, clusterdContext.Clientset, cm)
+		if err != nil {
+			logger.Warningf("failed to get discover pod to set ownerref. %+v", err)
+		}
 	} else {
 		if !kerrors.IsNotFound(err) {
 			logger.Infof("failed to get configmap: %v", err)
@@ -389,7 +395,7 @@ func updateDeviceCM(ctx context.Context, clusterdContext *clusterd.Context) erro
 	if err != nil {
 		return fmt.Errorf("failed to compare device lists: %v", err)
 	}
-	if !devicesEqual {
+	if !devicesEqual || ownerRefsUpdated {
 		data := make(map[string]string, 1)
 		data[LocalDiskCMData] = deviceStr
 		cm.Data = data
@@ -400,6 +406,22 @@ func updateDeviceCM(ctx context.Context, clusterdContext *clusterd.Context) erro
 		}
 	}
 	return nil
+}
+
+// ensureDeviceCMOwnerRefs adds the owner references of the running discover pod
+// to an existing device config map. Config maps created by older Rook versions
+// have no owner reference, so they would not be garbage collected with the
+// discover daemonset. It reports whether the owner references changed.
+func ensureDeviceCMOwnerRefs(ctx context.Context, clientset kubernetes.Interface, cm *v1.ConfigMap) (bool, error) {
+	if len(cm.OwnerReferences) > 0 {
+		return false, nil
+	}
+	discoverPod, err := k8sutil.GetRunningPod(ctx, clientset)
+	if err != nil {
+		return false, err
+	}
+	k8sutil.SetOwnerRefsWithoutBlockOwner(&cm.ObjectMeta, discoverPod.OwnerReferences)
+	return len(cm.OwnerReferences) > 0, nil
 }
 
 func logDevices(devices []*sys.LocalDisk) {
