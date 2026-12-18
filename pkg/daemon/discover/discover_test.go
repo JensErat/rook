@@ -24,10 +24,15 @@ import (
 	"testing"
 
 	"github.com/rook/rook/pkg/clusterd"
+	"github.com/rook/rook/pkg/operator/k8sutil"
 	exectest "github.com/rook/rook/pkg/util/exec/test"
 	"github.com/rook/rook/pkg/util/sys"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
 func TestProbeDevices(t *testing.T) {
@@ -482,4 +487,63 @@ func TestGetCephVolumeInventory(t *testing.T) {
 	cvdata, err = getCephVolumeInventory(context)
 	assert.Nil(t, err)
 	assert.Equal(t, len(*cvdata), 1)
+}
+
+func TestEnsureDeviceCMOwnerRefs(t *testing.T) {
+	const (
+		podName      = "rook-discover-abc"
+		podNamespace = "rook-ceph"
+	)
+	t.Setenv(k8sutil.PodNameEnvVar, podName)
+	t.Setenv(k8sutil.PodNamespaceEnvVar, podNamespace)
+
+	controller := true
+	discoverPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      podName,
+			Namespace: podNamespace,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "DaemonSet",
+				Name:       "rook-discover",
+				UID:        "daemonset-uid",
+				Controller: &controller,
+			}},
+		},
+	}
+
+	t.Run("backfills missing owner references", func(t *testing.T) {
+		clientset := k8sfake.NewClientset(discoverPod.DeepCopy())
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "local-device-node-1", Namespace: podNamespace}}
+
+		updated, err := ensureDeviceCMOwnerRefs(t.Context(), clientset, cm)
+		require.NoError(t, err)
+		assert.True(t, updated)
+		require.Len(t, cm.OwnerReferences, 1)
+		assert.Equal(t, "DaemonSet", cm.OwnerReferences[0].Kind)
+		assert.Equal(t, "rook-discover", cm.OwnerReferences[0].Name)
+
+		// a second run is a no-op
+		updated, err = ensureDeviceCMOwnerRefs(t.Context(), clientset, cm)
+		require.NoError(t, err)
+		assert.False(t, updated)
+	})
+
+	t.Run("leaves a config map with an owner reference alone", func(t *testing.T) {
+		clientset := k8sfake.NewClientset()
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			OwnerReferences: []metav1.OwnerReference{{Kind: "DaemonSet", Name: "other"}},
+		}}
+
+		updated, err := ensureDeviceCMOwnerRefs(t.Context(), clientset, cm)
+		require.NoError(t, err)
+		assert.False(t, updated)
+		assert.Len(t, cm.OwnerReferences, 1)
+	})
+
+	t.Run("returns an error when the discover pod is missing", func(t *testing.T) {
+		clientset := k8sfake.NewClientset()
+		_, err := ensureDeviceCMOwnerRefs(t.Context(), clientset, &corev1.ConfigMap{})
+		require.Error(t, err)
+	})
 }
